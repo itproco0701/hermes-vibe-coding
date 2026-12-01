@@ -102,7 +102,7 @@ All features are **additive + opt-in** — existing v2.4.0 calls and `judgments.
 | 1 | **CJK intent detection** (繁中 / 簡中 / 日本語 / 한국어) | "修 bug 找不到對應 category" |
 | 2 | **Project-level config** (`.hermes/strata-config.json` or `.vibe-config.json`) | Hard-coded thresholds in central config |
 | 3 | **Non-interactive `--auto-select` modes** (`first` / `best` / `random`) | Interactive prompt blocks CI / Telegram |
-| 4 | **Template system** (`db-migration`, `api-design`, `test-fix`, `perf`, `docs`, `component-first`, `test-first`) | Generic templates ignore domain best practices |
+| 4 | **Template system** (`minimal`, `structured`, `rewrite`, `transactional`, `contract-first`, `benchmark-first`, `test-first`, `docs-driven`, `component-first`) | Generic templates ignore domain best practices |
 | 5 | **Category-aware threshold + `threshold_overrides`** | Single 0.6 for `db` is wrong for `api` |
 | 6 | **Confidence-aware auto-select** (`auto_select_min_n` gate) | `best` with n=2 is just noise |
 | 7 | **`recalibrate` from historical judgments** | Manual threshold tuning |
@@ -111,10 +111,10 @@ Quick example:
 
 ```bash
 # 1. Init project config
-strata-plan init
+strata-plan config show
 
 # 2. Sample with template + non-interactive pick
-strata-plan sample "add OAuth to login flow" -t api-design -n 4
+strata-plan sample "add OAuth to login flow" -t contract-first -n 4
 strata-plan pick --auto-select best  # gated by auto_select_min_n
 
 # 3. Judge after execution
@@ -123,6 +123,20 @@ strata-plan judge .strata-plans/plan-*.md <outcome>
 # 4. After ≥5 judgments, recalibrate thresholds from real data
 strata-plan recalibrate
 ```
+
+**Template names.** `strata-plan templates` lists the built-in tags. The v2.4/v2.5
+domain names remain accepted as aliases, so older scripts keep working:
+
+| Alias | Built-in template |
+|-------|-------------------|
+| `api-design` | `contract-first` |
+| `db-migration` | `transactional` |
+| `perf` | `benchmark-first` |
+| `docs` | `docs-driven` |
+| `test-fix` | `test-first` |
+
+Passing `-t <template>` puts that template first and fills the remaining slots
+with other strategies, so a sample always offers more than one angle.
 
 ---
 

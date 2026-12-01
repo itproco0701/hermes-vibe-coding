@@ -365,8 +365,13 @@ def _strata_should_trigger(intent: str) -> bool:
     intent_lower = intent.lower()
     return any(kw in intent_lower for kw in STRATA_PLAN_TRIGGER_KEYWORDS)
 
-def try_strata_plan(intent: str, project_path: str, n: int = 3) -> str | None:
-    """Run `strata-plan sample` then `strata-plan pick`. Returns chosen plan path or None."""
+def try_strata_plan(intent: str, project_path: str, n: int = 3,
+                    auto_select: str | None = "first") -> str | None:
+    """Run `strata-plan sample` then `strata-plan pick`. Returns chosen plan path or None.
+
+    ``auto_select`` is passed to `strata-plan pick` so the call stays
+    non-interactive (the outer loop owns user interaction).
+    """
     if not (_has_strata() and _strata_should_trigger(intent)):
         return None
     print("\n🧪 StraTA mode: sampling strategy cards via strata-plan...")
@@ -375,11 +380,14 @@ def try_strata_plan(intent: str, project_path: str, n: int = 3) -> str | None:
     if sample.returncode != 0:
         print(f"  ⚠️ strata-plan sample failed: {sample.stderr.strip()[:200]}")
         return None
-    pick = subprocess.run([STRATA_PLAN_BIN, "pick"], capture_output=True, text=True, cwd=project_path)
+    pick_cmd = [STRATA_PLAN_BIN, "pick"]
+    if auto_select:
+        pick_cmd += ["--auto-select", auto_select]
+    pick = subprocess.run(pick_cmd, capture_output=True, text=True, cwd=project_path)
     if pick.returncode != 0:
         print(f"  ⚠️ strata-plan pick failed: {pick.stderr.strip()[:200]}")
         return None
-    chosen = _extract_chosen_plan_path(pick.stdout)
+    chosen = _extract_chosen_plan_path(pick.stdout, project_path)
     if not chosen or not Path(chosen).exists():
         print("  ⚠️ strata-plan pick returned no usable plan path")
         return None
@@ -390,25 +398,38 @@ def try_strata_plan(intent: str, project_path: str, n: int = 3) -> str | None:
     print(f"  ✅ StraTA winner written to: {saved}")
     return str(saved)
 
-def _extract_chosen_plan_path(pick_stdout: str) -> str | None:
-    lines = pick_stdout.splitlines()
-    plan_file = None
-    for i, line in enumerate(lines):
-        if "Strategy:" in line or "Plan file:" in line:
-            for nxt in lines[i + 1: i + 8]:
-                nxt = nxt.strip()
-                if nxt.startswith("/") and nxt.endswith(".md"):
-                    plan_file = nxt
-                    break
-            if plan_file:
-                break
-    if plan_file:
-        return plan_file
-    for line in lines:
+def _extract_chosen_plan_path(pick_stdout: str, project_path: str | None = None) -> str | None:
+    """Find the plan file that `strata-plan pick` wrote.
+
+    `pick` prints "Plan saved: <path>" where <path> is relative to the cwd it
+    ran in (the project root), so relative paths are resolved against it.
+    """
+    candidates: list[str] = []
+    for line in pick_stdout.splitlines():
         line = line.strip()
-        if line.startswith("/") and line.endswith(".md"):
-            return line
-    return None
+        if not line:
+            continue
+        if "Plan saved:" in line:
+            candidates.append(line.split("Plan saved:", 1)[1].strip())
+        elif line.endswith(".md"):
+            candidates.append(line)
+    resolved: list[str] = []
+    for cand in candidates:
+        p = Path(cand)
+        if not p.is_absolute():
+            p = Path(project_path) / p if project_path else p
+        resolved.append(str(p))
+        if p.exists():
+            return str(p)
+    return resolved[0] if resolved else None
+
+def _strata_record_failure_to_journal(project_path: str, outcome: str, plan_path: str) -> bool:
+    """Judge plan↔outcome after a failed attempt; record gaps to Mistake Journal.
+
+    Returns True when gaps were found and written to `.vibe-mistakes.json`.
+    """
+    judgment = run_self_judgment(plan_path, outcome, project_path)
+    return bool(judgment and judgment.get("missed_steps"))
 
 def run_self_judgment(plan_path: str, outcome: str, project_path: str) -> dict | None:
     """Call strata-plan judge; if missed_steps > 0, record to Mistake Journal."""
@@ -418,7 +439,7 @@ def run_self_judgment(plan_path: str, outcome: str, project_path: str) -> dict |
     outcome_path.parent.mkdir(parents=True, exist_ok=True)
     outcome_path.write_text(outcome)
     proc = subprocess.run(
-        [STRATA_PLAN_BIN, "judge", "--plan", plan_path, "--outcome", str(outcome_path)],
+        [STRATA_PLAN_BIN, "judge", plan_path, "--outcome", str(outcome_path), "--no-bridge"],
         capture_output=True, text=True, cwd=project_path,
     )
     try:
@@ -428,25 +449,25 @@ def run_self_judgment(plan_path: str, outcome: str, project_path: str) -> dict |
     if proc.returncode != 0:
         print(f"  ⚠️ strata-plan judge failed: {proc.stderr.strip()[:200]}")
         return None
-    judgment = None
-    for line in proc.stdout.splitlines():
-        line = line.strip()
-        if line.startswith("{") and "missed_steps" in line:
-            try:
-                judgment = json.loads(line)
-                break
-            except json.JSONDecodeError:
-                continue
+    judgment = _parse_judgment_output(proc.stdout)
     if judgment is None:
-        try:
-            judgment = json.loads(proc.stdout)
-        except json.JSONDecodeError:
-            print("  ⚠️ could not parse strata-plan judge output")
-            return None
+        print("  ⚠️ could not parse strata-plan judge output")
+        return None
     print(f"  📊 Self-judgment: score={judgment.get('score')} missed={len(judgment.get('missed_steps', []))}")
     if judgment.get("missed_steps"):
         record_plan_mistake(judgment, plan_path, project_path)
     return judgment
+
+def _parse_judgment_output(stdout: str) -> dict | None:
+    """Parse the JSON object strata-plan judge prints before its log line."""
+    start = stdout.find("{")
+    if start == -1:
+        return None
+    try:
+        obj, _ = json.JSONDecoder().raw_decode(stdout[start:])
+    except json.JSONDecodeError:
+        return None
+    return obj if isinstance(obj, dict) else None
 
 def record_plan_mistake(judgment: dict, plan_path: str, project_path: str):
     """Append a plan-outcome-mismatch entry to the project's Mistake Journal."""
@@ -493,6 +514,20 @@ def phase_plan(intent: str, repo_map: dict) -> str:
     plan_file = PLANS_DIR / f"{datetime.now():%Y%m%d-%H%M%S}.md"
     lang = repo_map["stack"]["lang"]
 
+    # StraTA: sample strategy cards and let the agent pick one before planning.
+    # The sampled card seeds the plan; the LLM still fills in repo-specific detail.
+    strata_plan_path = try_strata_plan(intent, repo_map["root"])
+    strata_context = ""
+    if strata_plan_path:
+        try:
+            strata_context = Path(strata_plan_path).read_text()
+        except OSError:
+            strata_context = ""
+    strata_hint = ""
+    if strata_context:
+        strata_hint = ("Sampled strategy card (use its approach, expand it to this repo):\n"
+                       + strata_context)
+
     goal = f"""You are a planning agent. Produce ONLY a markdown plan — no code, no explanations outside the plan.
 
 Intent: {intent}
@@ -504,7 +539,7 @@ Symbols (sample):
 {repo_map['symbols'][:3000]}
 Tests:
 {repo_map['tests']}
-
+{strata_hint}
 Write a plan with these exact sections:
 # Vibe Plan: <intent>
 ## Understanding
@@ -655,7 +690,7 @@ def phase_verify(lang: str, modified_files: list[str]) -> tuple[bool, str]:
 # ─────────────────────────────────────────────
 # Phase 5 — Self-Correction (error-recovery skill)
 # ─────────────────────────────────────────────
-def phase_correct(error_output: str, lang: str, plan: str, cycle: int) -> bool:
+def phase_correct(error_output: str, lang: str, plan: str, cycle: int, root: str = "") -> bool:
     section(f"Phase 5 — Self-Correction (cycle {cycle}/{MAX_CYCLES})")
 
     # Classify error
@@ -720,7 +755,7 @@ After fixing, describe in one sentence what you changed and why.""",
         context=f"Fix agent — cycle {cycle}. Minimal changes only.",
         toolsets="terminal,file"
     )
-    if _strata_record_failure_to_journal(root, error_output, plan_file):
+    if _strata_record_failure_to_journal(root or ".", error_output, plan):
         print("📓 Recorded strata plan↔outcome gap to Mistake Journal.")
     return True
 
@@ -857,7 +892,7 @@ def main():
             break
         cycles = cycle
         if cycle < max_cycles:
-            phase_correct(error_out, lang, plan_file, cycle)
+            phase_correct(error_out, lang, plan_file, cycle, root)
         else:
             print(f"\n❌ Could not auto-fix after {max_cycles} cycles.")
             print("Options: A) Describe the fix  B) vibe undo  C) commit anyway")
@@ -868,7 +903,7 @@ def main():
                 sys.exit(1)
             elif choice != "c":
                 user_hint = input("Describe the fix: ")
-                phase_correct(f"{error_out}\n\nUser hint: {user_hint}", lang, plan_file, cycle)
+                phase_correct(f"{error_out}\n\nUser hint: {user_hint}", lang, plan_file, cycle, root)
                 passed, error_out = phase_verify(lang, modified)
 
     # Phase 6: Commit
