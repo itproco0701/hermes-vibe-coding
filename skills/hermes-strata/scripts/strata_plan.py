@@ -22,8 +22,9 @@ import random
 import re
 import sys
 import textwrap
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -262,24 +263,77 @@ TEMPLATES: dict[str, Template] = {
 }
 
 
-def _resolve_template(template: str | None, intent: str, category: str) -> list[dict[str, Any]]:
-    """Return N template cards. If template is given, return one template's seed steps once.
-    If auto, pick templates whose best_for matches category, in stable order."""
+# v2.4/v2.5 documented domain names → current template tags. Keeps
+# `-t api-design` (README) working after the v2.5 template rename.
+TEMPLATE_ALIASES: dict[str, str] = {
+    "api-design": "contract-first",
+    "db-migration": "transactional",
+    "perf": "benchmark-first",
+    "docs": "docs-driven",
+    "test-fix": "test-first",
+}
+
+
+def _canonical_template(template: str | None) -> str | None:
+    """Resolve a user-supplied template name to a built-in tag.
+
+    Accepts the v2.4/v2.5 domain names (``api-design``, ``db-migration``,
+    ``perf``, ``docs``, ``test-fix``) as aliases of the current template tags.
+    Returns None for unknown names — the caller then falls back to auto mode.
+    """
+    if not template:
+        return None
+    key = template.strip().lower()
+    if key == "list":
+        return "list"
+    if key in TEMPLATE_ALIASES:
+        return TEMPLATE_ALIASES[key]
+    if key in TEMPLATES:
+        return key
+    return None
+
+
+def _auto_pool(category: str) -> list[dict[str, Any]]:
+    """Build the auto-mode candidate pool (v2.4 semantics).
+
+    ``minimal`` is always the first candidate (the low-risk baseline), then
+    every template whose ``best_for`` matches the detected category. If fewer
+    than 3 candidates matched, the pool is padded from the full template set
+    so that sampling never collapses to a single strategy.
+    """
     cats = [category] if category != "default" else ["fix"]
-    if template:
-        if template == "list":
-            return [asdict(t) for t in TEMPLATES.values()]
-        if template not in TEMPLATES:
-            print(f"⚠️ unknown template '{template}', falling back to auto", file=sys.stderr)
-            template = None
-    if template:
-        t = TEMPLATES[template]
-        return [asdict(t)]
-    out = []
+    pool: list[dict[str, Any]] = [asdict(TEMPLATES["minimal"])]
     for t in TEMPLATES.values():
+        if t.tag == "minimal":
+            continue
         if any(c in t.best_for for c in cats):
-            out.append(asdict(t))
-    return out[:5] or [asdict(TEMPLATES["minimal"])]
+            pool.append(asdict(t))
+    if len(pool) < 3:
+        have = {c["tag"] for c in pool}
+        for t in TEMPLATES.values():
+            if len(pool) >= 3:
+                break
+            if t.tag not in have:
+                pool.append(asdict(t))
+                have.add(t.tag)
+    return pool
+
+
+def _resolve_template(template: str | None, intent: str, category: str) -> list[dict[str, Any]]:
+    """Return the candidate card pool.
+
+    ``template`` must already be canonical (see :func:`_canonical_template`).
+    ``list`` returns every built-in template. An explicit template is the
+    primary card and the category pool supplies the alternatives. Auto mode
+    uses the v2.4 pool semantics (see :func:`_auto_pool`).
+    """
+    if template == "list":
+        return [asdict(t) for t in TEMPLATES.values()]
+    pool = _auto_pool(category)
+    if template:
+        primary = asdict(TEMPLATES[template])
+        return [primary] + [c for c in pool if c["tag"] != primary["tag"]]
+    return pool
 
 
 def _seed_steps_for(tag: str, intent: str) -> list[str]:
@@ -373,30 +427,92 @@ STEP_OPENER = re.compile(
     re.IGNORECASE,
 )
 
+# ─────────────────────────────────────────────
+# Step↔outcome matching — CJK aware
+# ─────────────────────────────────────────────
+# CJK scripts (Han / Kana / Hangul) do not separate words with spaces, so the
+# latin "token longer than 3 chars" rule never fires for them and every
+# Japanese/Korean step scored 0.0. CJK text is therefore compared as a
+# contiguous character run instead of as whitespace-separated tokens.
+CJK_RANGES = "\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af"
+_CJK_RE = re.compile(f"[{CJK_RANGES}]+")
+_LATIN_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_CJK_MIN_MATCH_RATIO = 0.6
+_CJK_MIN_MATCH_CHARS = 2
+
+
+def _latin_tokens(text: str) -> list[str]:
+    """Latin/digit tokens longer than 3 characters (v2.4 rule)."""
+    return [t for t in _LATIN_TOKEN_RE.findall(text.lower()[:60]) if len(t) > 3]
+
+
+def _cjk_text(text: str) -> str:
+    """All CJK characters of `text`, whitespace and punctuation removed."""
+    return "".join(_CJK_RE.findall(text))
+
+
+def _is_addressed(step: str, out_lower: str, out_cjk: str) -> bool:
+    """True when the outcome mentions the step.
+
+    Latin steps match on words longer than 3 characters. CJK steps match on
+    character runs, because a CJK "word" has no whitespace boundary: the step
+    counts as addressed when the outcome contains the run verbatim, or shares
+    a contiguous chunk covering most of it.
+    """
+    for tok in _latin_tokens(step):
+        if tok in out_lower:
+            return True
+    cjk = _cjk_text(step)
+    if not cjk or not out_cjk:
+        return False
+    if cjk in out_cjk:
+        return True
+    match = SequenceMatcher(None, cjk, out_cjk, autojunk=False).find_longest_match(
+        0, len(cjk), 0, len(out_cjk))
+    needed = max(_CJK_MIN_MATCH_CHARS, int(len(cjk) * _CJK_MIN_MATCH_RATIO))
+    return match.size >= needed
+
 
 def _extract_steps(plan: str) -> list[str]:
-    steps: list[str] = []
+    """Steps of a plan.
+
+    Only the "Implementation steps" section counts as verifiable work —
+    "Definition of done" / "Rollback" items are checklist prose, not steps,
+    and including them inflated the judge's denominator.
+    """
+    lines = plan.splitlines()
+    section_steps: list[str] = []
+    any_steps: list[str] = []
     in_section = False
-    for line in plan.splitlines():
+    for line in lines:
         if re.match(r"^#{1,6}\s+", line):
-            in_section = line.strip("#").strip().lower().startswith(("implementation", "steps", "step"))
+            heading = line.strip("#").strip().lower()
+            in_section = heading.startswith(("implementation", "steps", "step"))
             continue
-        if STEP_OPENER.match(line):
-            text = STEP_OPENER.sub("", line).strip()
-            text = re.sub(r"\[[ xX]\]\s*", "", text).strip()
-            if text:
-                steps.append(text)
-    return steps or [line.strip() for line in plan.splitlines() if line.strip()][:5]
+        if not STEP_OPENER.match(line):
+            continue
+        text = STEP_OPENER.sub("", line).strip()
+        text = re.sub(r"\[[ xX]\]\s*", "", text).strip()
+        if not text:
+            continue
+        any_steps.append(text)
+        if in_section:
+            section_steps.append(text)
+    if section_steps:
+        return section_steps
+    # No usable "Implementation steps" section — scan the whole plan.
+    return any_steps or [line.strip() for line in lines if line.strip()][:5]
 
 
 # ─────────────────────────────────────────────
 # Judge — same logic as v2.4 but takes config overrides
 # ─────────────────────────────────────────────
 def _judge(plan: str, outcome: str, score_hint: str | None,
-           intent: str = "", threshold: float | None = None) -> Judgment:
+           intent: str = "", threshold: float | None = None,
+           project_path: Path | None = None) -> Judgment:
     steps = _extract_steps(plan)
     category = _detect_intent_category(intent) if intent else "default"
-    cfg = _load_config()
+    cfg = _load_config(project_path)
     eff_threshold = threshold if threshold is not None else _threshold_for(category, cfg["threshold_overrides"])
     if not steps:
         return Judgment(score=0.5, reason="plan had no recognizable steps — nothing to verify",
@@ -405,10 +521,9 @@ def _judge(plan: str, outcome: str, score_hint: str | None,
     addressed = 0
     missed: list[str] = []
     out_lower = outcome.lower()
+    out_cjk = _cjk_text(outcome)
     for s in steps:
-        key = re.sub(r"[^a-z0-9\u4e00-\u9fff ]+", " ", s.lower()).strip()[:40]
-        tokens = [t for t in key.split() if len(t) > 3]
-        if key and any(tok in out_lower for tok in tokens):
+        if _is_addressed(s, out_lower, out_cjk):
             addressed += 1
         else:
             missed.append(s.strip())
@@ -509,11 +624,17 @@ def cmd_sample(intent: str, n: int, template: str | None) -> int:
     else:
         category = _detect_intent_category(intent)
     template = template or cfg.get("default_template")
-    cards_dicts = _resolve_template(template, intent, category)
-    if template and template != "list":
-        cards_dicts = cards_dicts * max(1, n)
-    elif not template:
-        cards_dicts = cards_dicts[:max(1, n)] or [asdict(TEMPLATES["minimal"])]
+    canonical = _canonical_template(template)
+    if template and canonical is None:
+        print(f"⚠️ unknown template '{template}', falling back to auto", file=sys.stderr)
+        canonical = None
+    cards_dicts = _resolve_template(canonical, intent, category)
+    if canonical == "list":
+        pass  # explicit "list" shows every built-in template
+    else:
+        # v2.4 fill rule: repeat the candidate pool until n cards are produced.
+        pool = cards_dicts
+        cards_dicts = (pool * ((n // len(pool)) + 1))[:n]
     cards = [
         PlanCard(
             tag=c["tag"], one_liner=c["one_liner"], tradeoff=c["tradeoff"], risk=c["risk"],
@@ -526,7 +647,7 @@ def cmd_sample(intent: str, n: int, template: str | None) -> int:
     bp = PLANS_DIR / f"bundle-{_ts()}-{hashlib.md5(intent.encode()).hexdigest()[:6]}.json"
     bp.write_text(json.dumps(asdict(bundle), ensure_ascii=False, indent=2))
     print(f"intent_category: {category}")
-    print(f"template: {template or 'auto'}")
+    print(f"template: {canonical or 'auto'}")
     print(f"bundle: {bp.name}")
     for i, c in enumerate(cards, 1):
         print(f"  [{i}] {c.tag:<10} risk={c.risk:<6} {c.one_liner[:60]}")
@@ -548,10 +669,28 @@ def _load_bundle(bundle_arg: str | None) -> Path:
     return bundles[-1]
 
 
+_PLAN_CARD_FIELDS = {f.name for f in fields(PlanCard)}
+
+
+def _card_from_dict(raw: dict) -> PlanCard:
+    """Build a PlanCard from a bundle entry, ignoring unknown fields.
+
+    v2.4 bundles carry a `best_for` field that v2.5 dropped from PlanCard —
+    passing it through verbatim raised TypeError and broke `pick`.
+    """
+    kwargs = {k: v for k, v in raw.items() if k in _PLAN_CARD_FIELDS}
+    kwargs.setdefault("tag", "?")
+    kwargs.setdefault("one_liner", "")
+    kwargs.setdefault("tradeoff", "")
+    kwargs.setdefault("risk", "?")
+    kwargs.setdefault("steps", [])
+    return PlanCard(**kwargs)
+
+
 def _load_bundle_obj(bp: Path) -> Bundle:
     data = json.loads(bp.read_text())
-    cards = [PlanCard(**c) for c in data["cards"]]
-    return Bundle(intent=data["intent"], created_at=data["created_at"], cards=cards)
+    cards = [_card_from_dict(c) for c in data.get("cards", [])]
+    return Bundle(intent=data.get("intent", ""), created_at=data.get("created_at", ""), cards=cards)
 
 
 def _auto_select_card(bundle: Bundle, mode: str, project_path: Path | None = None) -> PlanCard:
@@ -662,7 +801,8 @@ def _render_plan_md(intent: str, card: PlanCard) -> str:
 
 
 def cmd_judge(plan: str, outcome_arg: str | None, score_hint: str | None,
-              threshold: float | None, project_path: str | None) -> int:
+              threshold: float | None, project_path: str | None,
+              bridge: bool = True) -> int:
     plan_path = Path(plan)
     if not plan_path.exists():
         sys.exit(f"plan not found: {plan}")
@@ -676,7 +816,8 @@ def cmd_judge(plan: str, outcome_arg: str | None, score_hint: str | None,
     intent_match = re.search(r"^#\s*Plan:\s*(.+)$", plan_text, flags=re.MULTILINE)
     intent = intent_match.group(1).strip() if intent_match else ""
     proj = Path(project_path) if project_path else Path.cwd()
-    j = _judge(plan_text, outcome_text, score_hint, intent=intent, threshold=threshold)
+    j = _judge(plan_text, outcome_text, score_hint, intent=intent, threshold=threshold,
+               project_path=proj)
     _ensure_plans_dir()
     log_entry = {
         "plan": str(plan_path),
@@ -696,8 +837,11 @@ def cmd_judge(plan: str, outcome_arg: str | None, score_hint: str | None,
     print(json.dumps(asdict(j), indent=2, ensure_ascii=False))
     print(f"\nLogged to {JUDGMENTS_FILE}")
     if j.score < j.threshold:
-        print(f"Score {j.score} < threshold {j.threshold} — bridge to Mistake Journal will fire.")
-        _bridge_to_mistake_journal(proj, j, str(plan_path), intent)
+        if bridge:
+            print(f"Score {j.score} < threshold {j.threshold} — bridge to Mistake Journal will fire.")
+            _bridge_to_mistake_journal(proj, j, str(plan_path), intent)
+        else:
+            print(f"Score {j.score} < threshold {j.threshold} — Mistake Journal bridge disabled (--no-bridge).")
     else:
         print("Score >= threshold — no Mistake Journal entry needed.")
     return 0
@@ -877,6 +1021,10 @@ def cmd_templates() -> int:
     for t in TEMPLATES.values():
         print(f"  {t.tag:<14} risk={t.risk:<6} best_for={','.join(t.best_for)}")
     print()
+    print("Legacy aliases (accepted by -t):")
+    for alias, tag in TEMPLATE_ALIASES.items():
+        print(f"  {alias:<14} → {tag}")
+    print()
     print("Auto-detected intent categories:")
     print("  " + ", ".join(sorted(INTENT_KEYWORD_ALIASES.keys())))
     print()
@@ -892,9 +1040,12 @@ def cmd_config_show() -> int:
 
 def cmd_config_set(key: str, value: str) -> int:
     cfg = _load_config()
-    if key not in DEFAULT_CONFIG and key != "threshold_overrides":
+    if key.startswith("threshold_overrides."):
+        _, cat = key.split(".", 1)
+        cfg["threshold_overrides"][cat] = float(value)
+    elif key not in DEFAULT_CONFIG and key != "threshold_overrides":
         sys.exit(f"unknown config key: {key}")
-    if key == "default_n_cards":
+    elif key == "default_n_cards":
         cfg["default_n_cards"] = int(value)
     elif key == "auto_select":
         cfg["auto_select"] = None if value == "none" else value
@@ -902,9 +1053,6 @@ def cmd_config_set(key: str, value: str) -> int:
         cfg["auto_select_min_n"] = int(value)
     elif key == "excluded_keywords":
         cfg["excluded_keywords"] = [v.strip() for v in value.split(",") if v.strip()]
-    elif key.startswith("threshold_overrides."):
-        _, cat = key.split(".", 1)
-        cfg["threshold_overrides"][cat] = float(value)
     else:
         cfg[key] = value
     target = _save_config(cfg)
@@ -969,8 +1117,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--score-hint", default=None)
     sp.add_argument("--threshold", type=float, default=None)
     sp.add_argument("--project-path", default=None)
+    sp.add_argument("--no-bridge", dest="bridge", action="store_false", default=True,
+                    help="skip the Mistake Journal auto-bridge (the caller records it)")
     sp.set_defaults(func=lambda a: cmd_judge(a.plan, a.outcome or a.outcome_text,
-                                              a.score_hint, a.threshold, a.project_path))
+                                              a.score_hint, a.threshold, a.project_path,
+                                              a.bridge))
 
     sp = sub.add_parser("bundle", help="sample + pick in one call")
     sp.add_argument("intent")
